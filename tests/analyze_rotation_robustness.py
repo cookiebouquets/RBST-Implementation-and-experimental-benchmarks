@@ -1,228 +1,248 @@
-"""Paired bootstrap evaluation of Rotation-PCA versus QR stochastic subspace iteration.
-
-Input is the three CSVs emitted by controlled_rotation_robustness.py.
-Selections are made on DEVELOPMENT data only; held-out values never choose settings.
-Paired trial bootstrap resamples trial IDs (all angles together), rather than time steps.
-
-"""
+"""Analyze linear/nonlinear RBST benchmark CSVs without selecting on test outcomes."""
 import argparse
 from pathlib import Path
+import itertools
+import json
+import re
+import warnings
 import numpy as np
 import pandas as pd
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-METRICS = {'steady_state_error': 'Steady-state Grassmann distance',
-           'mean_post_error': 'Mean post-shift Grassmann distance',
-           'restricted_recovery': 'Restricted recovery (samples)',
-           'converged': 'Recovery success rate'}
-LOWER_BETTER = {'steady_state_error','mean_post_error','restricted_recovery'}
-METHODS = ['Oja (QR)', 'Rotation-PCA']
-SCENARIO_META = ['scenario_id','noise_sigma','outlier_prob','outlier_scale','outlier_mode']
+METRICS = {'steady_state_error':'Steady-state normalized chordal distance',
+           'restricted_recovery':'Restricted recovery (samples)',
+           'mean_post_error':'Mean tracking error',
+           'converged':'Recovery success rate',
+           'q95_tracking_error':'95th percentile tracking error',
+           'failed':'Numerical failure rate'}
+POLICIES = {'min_steady':'steady_state_error','min_post':'mean_post_error','fastest':'restricted_recovery'}
+COLORS = {'Oja (QR)':'#0072B2','GROUSE':'#009E73','GRASTA':'#CC79A7','PAST':'#E69F00',
+          'Residual-gated PAST':'#56B4E9','RBST (psi=0)':'#D55E00','RBST (psi=1)':'#D55E00',
+          'RBST (psi=2)':'#D55E00','Rotation-PCA':'#D55E00'}
+MARKERS = {'RBST (psi=0)':'o','RBST (psi=1)':'s','RBST (psi=2)':'^','Oja (QR)':'D','GROUSE':'v','GRASTA':'P','PAST':'X','Residual-gated PAST':'*'}
+STYLES = {'RBST (psi=0)':'-','RBST (psi=1)':'--','RBST (psi=2)':':'}
 
+def slug(s): return re.sub(r'[^a-zA-Z0-9_-]+','_',str(s)).strip('_')
+def style(m):
+    return dict(color=COLORS.get(m,'#555555'),marker=MARKERS.get(m,'x'),linestyle=STYLES.get(m,'-'))
+def label(m): return m.replace('RBST (psi=',r'RBST ($\psi=').replace('0)','0$)').replace('1)','1$)').replace('2)','2$)') if m.startswith('RBST (psi=') else m
 
 def parse_args():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.ArgumentDefaultsHelpFormatter)
-    p.add_argument('--trials', default='test_trials.csv')
-    p.add_argument('--development', default='development_selection.csv')
-    p.add_argument('--summary', default='test_summary.csv')
-    p.add_argument('--outdir', default='results/rotation_robustness_inference')
-    p.add_argument('--bootstrap-reps', type=int, default=5000)
-    p.add_argument('--confidence', type=float, default=0.95)
-    p.add_argument('--seed', type=int, default=2027)
-    p.add_argument('--policies', nargs='+', choices=['min_steady','min_post','fastest'],
-                   default=['min_steady','min_post','fastest'])
-    return p.parse_args()
+    p=argparse.ArgumentParser(description=__doc__)
+    p.add_argument('--results-dir',type=Path,nargs='+',help='One or more benchmark output roots')
+    p.add_argument('--labels',nargs='+',help='Unique labels for results directories')
+    p.add_argument('--trials',type=Path,default=Path('test_trials.csv'))
+    p.add_argument('--development',type=Path,default=Path('development_selection.csv'))
+    p.add_argument('--summary',type=Path,default=Path('test_summary.csv'))
+    p.add_argument('--outdir',type=Path,default=Path('results/rotation_robustness_inference'))
+    p.add_argument('--bootstrap-reps',type=int,default=5000)
+    p.add_argument('--confidence',type=float,default=.95)
+    p.add_argument('--seed',type=int,default=2027)
+    p.add_argument('--policies',nargs='+',choices=POLICIES,default=list(POLICIES))
+    p.add_argument('--methods',nargs='+')
+    p.add_argument('--reference',default='GROUSE',help='Baseline for paired differences; all other methods minus this baseline')
+    p.add_argument('--formats',nargs='+',choices=['pdf','svg','png'],default=['pdf','svg','png'])
+    p.add_argument('--columns',type=int,choices=[1,2],default=2)
+    p.add_argument('--timing',action='store_true',help='Plot timing only for runs with settings.json workers=1')
+    a=p.parse_args()
+    if a.bootstrap_reps<100 or not 0<a.confidence<1: p.error('Invalid bootstrap settings')
+    if a.labels and (not a.results_dir or len(a.labels)!=len(a.results_dir) or len(set(a.labels))!=len(a.labels)): p.error('--labels must match directories and be unique')
+    return a
 
+def read_runs(a):
+    roots=a.results_dir or [None]
+    for i,root in enumerate(roots):
+        name=a.labels[i] if a.labels else (root.name if root else 'linear')
+        if root is None:
+            yield name, 'linear', pd.read_csv(a.trials), pd.read_csv(a.development), {}
+            continue
+        settings=json.loads((root/'settings.json').read_text()) if (root/'settings.json').exists() else {}
+        if (root/'test_trials.csv').exists() and (root/'development_selection.csv').exists():
+            yield name,'linear',pd.read_csv(root/'test_trials.csv'),pd.read_csv(root/'development_selection.csv'),settings
+        else:
+            folders=[root] if (root/'selection.csv').exists() else sorted(root.glob('*/selection.csv'))
+            folders=[p if p.is_dir() else p.parent for p in folders]
+            if not folders: raise ValueError(f'No recognized benchmark CSVs in {root}')
+            ts=[]; ds=[]
+            for folder in folders:
+                # A summary is written only after the held-out phase completes.
+                if not (folder/'summary.csv').exists():
+                    warnings.warn(f'Skipping unfinished condition {folder}'); continue
+                t=pd.read_csv(folder/'test_trials.csv'); d=pd.read_csv(folder/'selection.csv')
+                for f in (t,d): f['scenario_id']=folder.name
+                ts.append(t); ds.append(d)
+            if not ts: raise ValueError(f'No completed conditions in {root}')
+            yield name,'nonlinear',pd.concat(ts,ignore_index=True),pd.concat(ds,ignore_index=True),settings
 
-def validate(trials, dev, summary):
-    required_trials = SCENARIO_META + ['angle','trial','seed','config_id','method'] + list(METRICS)
-    required_dev = ['scenario_id','config_id','method','mean_steady','mean_post_error','mean_restricted_recovery','pareto_selected']
-    for name,frame,required in [('trials',trials,required_trials),('development',dev,required_dev),
-                                ('summary',summary,['scenario_id','config_id','method'])]:
-        absent = set(required)-set(frame.columns)
-        if absent: raise ValueError(f'{name} missing columns: {sorted(absent)}')
-    if len(trials) == 0: raise ValueError('Empty trials file')
-    if not 0 < args.confidence < 1: raise ValueError('Confidence must be in (0,1)')
-    if args.bootstrap_reps < 100: raise ValueError('Use at least 100 bootstrap replicates')
-    if trials.duplicated(['scenario_id','angle','trial','seed','method','config_id']).any():
-        raise ValueError('Duplicate held-out rows for scenario/angle/trial/seed/method/config')
-    if (trials['phase'] != 'test').any():
-        raise ValueError('Expected only held-out test rows in test_trials.csv')
-    if not set(METHODS).issubset(set(trials.method)):
-        raise ValueError(f'Expected methods {METHODS}; found {sorted(trials.method.unique())}')
-    # Validate trial seeds correspond one-to-one within scenario/trial, including angles.
-    if trials.groupby(['scenario_id','angle','trial'])['seed'].nunique().max()!=1:
-        raise ValueError('Mismatched seeds across methods/configurations')
+def scenario_label(s,t):
+    if 'outlier_mode' in t:
+        r=t.iloc[0]; p=r.outlier_prob
+        return f'Clean (σ={r.noise_sigma:g})' if p==0 else f'{r.outlier_mode.capitalize()}\np={p:g}, a={r.outlier_scale:g}' + f', σ={r.noise_sigma:g}'
+    return s.replace('_',' ')
 
+def validate(t,d,settings,kind):
+    keys=['scenario_id','method','config_id','trial','seed']+(['angle'] if kind=='linear' else [])
+    if t.empty or t.duplicated(keys).any(): raise ValueError('Empty or duplicate test trial rows')
+    if 'phase' in t and not t.phase.eq('test').all(): raise ValueError('Non-test rows in test file')
+    if d.duplicated(['scenario_id','method','config_id']).any(): raise ValueError('Duplicate development configurations')
+    if settings.get('test_trials'):
+        counts=t.groupby(['scenario_id','method','config_id']+(['angle'] if kind=='linear' else [])).size()
+        if not counts.eq(settings['test_trials']).all(): raise ValueError('Incomplete held-out trials')
+        if kind=='linear' and settings.get('angles'):
+            counts=t.groupby(['scenario_id','method','config_id']).angle.nunique()
+            if not counts.eq(len(settings['angles'])).all(): raise ValueError('Incomplete held-out angles')
+    if 'failed' in t and t.failed.gt(0).any(): warnings.warn('Numerical failures present; nonfinite metrics are not silently discarded in inference.')
 
-def select_configs(dev, policies, available):
-    # Select from ALL development configurations, not only Pareto-flagged entries,
-    # ensuring we never optimize with held-out labels.
-    objective = {'min_steady':'mean_steady','min_post':'mean_post_error','fastest':'mean_restricted_recovery'}
+def choose(t,d,policies):
+    d=d.rename(columns={'mean_steady':'steady_state_error','mean_restricted_recovery':'restricted_recovery'})
+    keys=['scenario_id','method','config_id']
+    avail=t[keys].drop_duplicates()
+    flag='pareto_selected' if 'pareto_selected' in d else 'selected' if 'selected' in d else None
+    if flag:
+        selected=d[d[flag].astype(str).str.lower().isin(['true','1','1.0'])]
+        missing=selected.merge(avail,on=keys,how='left',indicator=True)
+        if missing._merge.ne('both').any(): raise ValueError('Development-selected configurations missing from held-out data')
+    eligible=d.merge(avail,on=keys,validate='one_to_one')
     rows=[]
-    # Restrict to configurations the experiment actually carried to held-out testing.
-    # This is design-based filtering, not a selection using held-out outcomes.
-    eligible=dev.merge(available, on=['scenario_id','method','config_id'],how='inner',validate='one_to_one')
-    for (sc,method),g in eligible.groupby(['scenario_id','method'],sort=True):
-        for policy in policies:
-            best = g.sort_values([objective[policy],'config_id'],kind='stable').iloc[0]
-            rows.append({'scenario_id':sc,'method':method,'policy':policy,'config_id':best.config_id,
-                         'development_objective':objective[policy],
-                         'development_value':float(best[objective[policy]]),
-                         'development_pareto_selected':bool(best.pareto_selected)})
+    for (s,m),g in eligible.groupby(['scenario_id','method']):
+        for p in policies:
+            metric=POLICIES[p]
+            if metric not in g or not np.isfinite(g[metric]).any(): continue
+            q=g[np.isfinite(g[metric])].copy()
+            order=(['failed'] if 'failed' in q else [])+[metric,'config_id']
+            r=q.sort_values(order).iloc[0]
+            rows.append(dict(scenario_id=s,method=m,policy=p,config_id=r.config_id,development_objective=metric,development_value=r[metric]))
     return pd.DataFrame(rows)
 
+def interval(x,idx,alpha):
+    x=np.asarray(x,float)
+    if not np.isfinite(x).all(): return (np.nan,np.nan,np.nan)
+    lo,hi=np.quantile(x[idx].mean(axis=1),[alpha/2,1-alpha/2])
+    return float(x.mean()),float(lo),float(hi)
 
-def bootstrap_pair(g, reps, alpha, rng):
-    # A paired bootstrap uses exactly the same resampled trial indices for both methods.
-    # g holds one row per scenario/angle/trial/seed and both method metrics in columns.
-    values = {}
-    for k in METRICS:
-        a=g[f'{k}__Rotation-PCA'].to_numpy(dtype=float)
-        b=g[f'{k}__Oja (QR)'].to_numpy(dtype=float)
-        if not (np.isfinite(a).all() and np.isfinite(b).all()):
-            raise ValueError(f'Nonfinite data for metric {k}')
-        values[k]=(a,b)
-    n=len(g)
-    # Batch the bootstrap to cap peak RAM for large numbers of trials.
-    intervals={}
-    qs = [alpha/2,1-alpha/2]
-    for metric,(a,b) in values.items():
-        rot_samples=[]; oja_samples=[]; diff_samples=[]
-        for start in range(0,reps,512):
-            m=min(512,reps-start)
-            ix=rng.integers(0,n,size=(m,n))
-            r=a[ix].mean(axis=1); o=b[ix].mean(axis=1)
-            rot_samples.append(r); oja_samples.append(o); diff_samples.append(r-o)
-        rr=np.concatenate(rot_samples); oo=np.concatenate(oja_samples); dd=np.concatenate(diff_samples)
-        # Difference is Rotation-PCA minus Oja; negative means Rotation-PCA better for errors/recovery.
-        for label,orig,boot in [('Rotation-PCA',a.mean(),rr),('Oja (QR)',b.mean(),oo),('Rotation-minus-Oja',a.mean()-b.mean(),dd)]:
-            lo,hi=np.quantile(boot,qs)
-            intervals[(metric,label)]=(float(orig),float(lo),float(hi))
-    return intervals
-
-
-def prepare_paired(trials, selections):
-    chosen=trials.merge(selections[['scenario_id','method','policy','config_id']],
-                         on=['scenario_id','method','config_id'],how='inner',validate='many_to_many')
-    if chosen.empty: raise ValueError('No matching held-out rows for development-selected configurations')
-    paired=[]
-    keys=['scenario_id','policy','angle','trial','seed']
-    for (sc,pol),g in chosen.groupby(['scenario_id','policy'],sort=True):
-        if g.duplicated(keys+['method']).any():
-            raise ValueError(f'Duplicate method rows for scenario={sc}, policy={pol}')
-        left=g[g.method==METHODS[0]][keys+list(METRICS)]
-        right=g[g.method==METHODS[1]][keys+list(METRICS)]
-        q=left.merge(right,on=keys,suffixes=('__Oja (QR)','__Rotation-PCA'),validate='one_to_one',indicator=True)
-        if len(q)!=len(left) or len(q)!=len(right):
-            raise ValueError(f'Incomplete paired data in {sc}, {pol}; do not silently drop missing trials')
-        paired.append(q.drop(columns=['_merge']))
-    return pd.concat(paired,ignore_index=True)
-
-
-def build_stats(paired, trials, reps, confidence, seed):
-    rng=np.random.default_rng(seed)
-    rows=[]
-    # Group by trial (not individual angle), preserving within-trial dependence across angles.
-    for (sc,pol),g in paired.groupby(['scenario_id','policy'],sort=True):
-        for angle,subset in [('pooled',g)]+[(str(x),v) for x,v in g.groupby('angle',sort=True)]:
-            if angle=='pooled':
-                # Average metrics over angles within trial before resampling.
-                t=subset.groupby('trial',as_index=False).agg({c:'mean' for c in subset.columns if '__' in c})
-            else:
-                t=subset
-            ci=bootstrap_pair(t,reps,1-confidence,rng)
+def infer(t,chosen,a,kind):
+    data=t.merge(chosen,on=['scenario_id','method','config_id'],validate='many_to_many')
+    stats=[]; pairs=[]; rng=np.random.default_rng(a.seed)
+    for (s,p),g in data.groupby(['scenario_id','policy']):
+        groups=[('pooled',g)]+([(str(k),v) for k,v in g.groupby('angle')] if kind=='linear' else [])
+        for angle,q in groups:
+            keys=['trial','seed']+(['angle'] if kind=='linear' else [])
+            methods=sorted(q.method.unique())
             for metric in METRICS:
-                rot=ci[(metric,'Rotation-PCA')]; oja=ci[(metric,'Oja (QR)')]; diff=ci[(metric,'Rotation-minus-Oja')]
-                rows.append({'scenario_id':sc,'policy':pol,'angle':angle,'metric':metric,
-                             'n_independent_trials':len(t),
-                             'rotation_mean':rot[0],'rotation_ci_low':rot[1],'rotation_ci_high':rot[2],
-                             'oja_mean':oja[0],'oja_ci_low':oja[1],'oja_ci_high':oja[2],
-                             'difference_rotation_minus_oja':diff[0],
-                             'difference_ci_low':diff[1],'difference_ci_high':diff[2],
-                             'ci_excludes_zero':bool(diff[1]>0 or diff[2]<0),
-                             'rotation_better':bool(diff[0]<0 if metric in LOWER_BETTER else diff[0]>0)})
-    out=pd.DataFrame(rows)
-    return out.merge(trials[SCENARIO_META].drop_duplicates('scenario_id'),on='scenario_id',validate='many_to_one')
+                if metric not in q or q[metric].isna().all(): continue
+                wide=q.pivot(index=keys,columns='method',values=metric).sort_index().astype(float)
+                # Verify complete pairing independently of the metric values.
+                count=q.assign(present=1).pivot(index=keys,columns='method',values='present')
+                if count.isna().any().any(): raise ValueError(f'Incomplete pairing: {s}, {p}, {angle}')
+                if angle=='pooled' and kind=='linear':
+                    # Preserve original analysis: aggregate angles per trial, then resample trial blocks.
+                    n_angles=q.angle.nunique()
+                    if not wide.groupby(level='trial').size().eq(n_angles).all(): raise ValueError('Incomplete angle blocks')
+                    wide=wide.groupby(level='trial').agg(lambda x: x.mean(skipna=False))
+                n=len(wide)
+                if n<2: warnings.warn(f'Only {n} trial(s): intervals are uninformative')
+                idx=rng.integers(n,size=(a.bootstrap_reps,n))
+                for m in methods:
+                    mean,lo,hi=interval(wide[m],idx,1-a.confidence)
+                    stats.append(dict(scenario_id=s,policy=p,angle=angle,metric=metric,method=m,n_independent_trials=n,mean=mean,ci_low=lo,ci_high=hi))
+                for m,b in itertools.combinations(methods,2):
+                    mean,lo,hi=interval(wide[m]-wide[b],idx,1-a.confidence)
+                    pairs.append(dict(scenario_id=s,policy=p,angle=angle,metric=metric,method_a=m,method_b=b,n_independent_trials=n,mean_difference=mean,ci_low=lo,ci_high=hi))
+    return pd.DataFrame(stats),pd.DataFrame(pairs)
 
+def save(fig,path,a):
+    fig.tight_layout()
+    for ext in a.formats: fig.savefig(path.with_suffix('.'+ext),dpi=300,bbox_inches='tight')
+    plt.close(fig)
 
-def plot_bars(stats,outdir,confidence):
-    # One plot per metric/policy, with independent points and percentile uncertainty bars.
-    for policy in stats.policy.unique():
-        for metric in METRICS:
-            df=stats[(stats.policy==policy)&(stats.metric==metric)&(stats.angle=='pooled')].copy()
-            df=df.sort_values(['outlier_mode','outlier_prob','outlier_scale'])
-            labels=[('Clean' if p==0 else f'{mode} p={p:g} a={a:g}') for mode,p,a in zip(df.outlier_mode,df.outlier_prob,df.outlier_scale)]
-            fig,ax=plt.subplots(figsize=(max(9,len(df)*1.2),5.3))
-            x=np.arange(len(df),dtype=float)
-            for method,delta,prefix in [(METHODS[0],-0.16,'oja'),(METHODS[1],0.16,'rotation')]:
-                y=df[f'{prefix}_mean'].to_numpy()
-                lo=df[f'{prefix}_ci_low'].to_numpy(); hi=df[f'{prefix}_ci_high'].to_numpy()
-                ax.errorbar(x+delta,y,yerr=[np.maximum(0,y-lo),np.maximum(0,hi-y)],
-                            fmt='o',capsize=3,label=method)
-            ax.set_xticks(x,labels,rotation=35,ha='right')
-            ax.set_ylabel(METRICS[metric]); ax.set_title(f'{policy}: {confidence:.0%} trial-bootstrap confidence intervals')
-            ax.legend(); ax.grid(axis='y',alpha=0.25)
-            fig.tight_layout()
-            fig.savefig(outdir/f'{policy}_{metric}_by_scenario.png',dpi=200)
-            plt.close(fig)
+def axes(a,height=2.6):
+    return plt.subplots(figsize=(3.5 if a.columns==1 else 7.16,height))
 
+def frontier(t,out,a):
+    if not {'steady_state_error','restricted_recovery'}.issubset(t): return
+    for s,g in t.groupby('scenario_id'):
+        q=g.groupby(['method','config_id'],as_index=False)[['steady_state_error','restricted_recovery']].agg(lambda x:x.mean(skipna=False)).dropna()
+        if q.empty: continue
+        fig,ax=axes(a,3.1)
+        for m,v in q.groupby('method'):
+            x=v.restricted_recovery.to_numpy(); y=v.steady_state_error.to_numpy()
+            keep=np.array([not np.any((x<=xx)&(y<=yy)&((x<xx)|(y<yy))) for xx,yy in zip(x,y)])
+            st=style(m); ax.scatter(x,y,color=st['color'],marker=st['marker'],s=15,alpha=.35)
+            z=v[keep].sort_values('restricted_recovery'); ax.plot(z.restricted_recovery,z.steady_state_error,**st,label=label(m))
+        ax.set(xlabel=METRICS['restricted_recovery'],ylabel=METRICS['steady_state_error']); ax.grid(alpha=.2); ax.legend(fontsize=7,ncol=2)
+        save(fig,out/f'pareto_{slug(s)}',a)
 
-def plot_difference(stats,outdir,confidence):
-    for policy in stats.policy.unique():
-        for metric in METRICS:
-            df=stats[(stats.policy==policy)&(stats.metric==metric)&(stats.angle=='pooled')].copy()
-            df=df.sort_values(['outlier_mode','outlier_prob','outlier_scale'])
-            labels=[('Clean' if p==0 else f'{mode} p={p:g} a={a:g}') for mode,p,a in zip(df.outlier_mode,df.outlier_prob,df.outlier_scale)]
-            y=df.difference_rotation_minus_oja.to_numpy(); lo=df.difference_ci_low.to_numpy(); hi=df.difference_ci_high.to_numpy()
-            fig,ax=plt.subplots(figsize=(max(9,len(df)*1.2),5.3))
-            ax.errorbar(range(len(df)),y,yerr=[np.maximum(0,y-lo),np.maximum(0,hi-y)],fmt='o',capsize=3)
-            ax.axhline(0,linestyle='--',linewidth=1)
-            ax.set_xticks(range(len(df)),labels,rotation=35,ha='right')
-            ax.set_ylabel('Rotation-PCA minus Oja (paired mean difference)')
-            ax.set_title(f'{policy}: {METRICS[metric]} — {confidence:.0%} paired CI')
-            ax.grid(axis='y',alpha=0.25)
-            fig.tight_layout(); fig.savefig(outdir/f'{policy}_{metric}_paired_difference.png',dpi=200);plt.close(fig)
+def errorbars(ax,x,g,m):
+    st=style(m); y=g['mean'].to_numpy(float); lo=g.ci_low.to_numpy(float); hi=g.ci_high.to_numpy(float)
+    ax.errorbar(x,y,yerr=[np.maximum(0,y-lo),np.maximum(0,hi-y)],capsize=2,markersize=3,label=label(m),**st)
 
+def plots(stats,pairs,t,out,a):
+    names={s:scenario_label(s,g) for s,g in t.groupby('scenario_id')}
+    pooled=stats[stats.angle=='pooled']
+    for (p,metric),g in pooled.groupby(['policy','metric']):
+        if not np.isfinite(g['mean']).any(): continue
+        sc=list(dict.fromkeys(g.scenario_id)); sc.sort(key=lambda s: ('gaussian' not in s and '_none_' not in s,s))
+        fig,ax=axes(a,3.1)
+        methods=sorted(g.method.unique()); offsets=np.linspace(-.22,.22,len(methods)) if len(methods)>1 else [0]
+        for m,off in zip(methods,offsets):
+            q=g[g.method==m].set_index('scenario_id').reindex(sc); errorbars(ax,np.arange(len(sc))+off,q,m)
+        ax.set_xticks(range(len(sc)),[names[s] for s in sc],rotation=35,ha='right'); ax.set_ylabel(METRICS[metric]); ax.grid(alpha=.2); ax.legend(fontsize=7,ncol=2)
+        save(fig,out/f'{p}_{metric}_by_scenario',a)
+    for (s,p,metric),g in stats[stats.angle!='pooled'].groupby(['scenario_id','policy','metric']):
+        if not np.isfinite(g['mean']).any(): continue
+        fig,ax=axes(a)
+        for m,q in g.groupby('method'):
+            q=q.assign(deg=q.angle.astype(float)).sort_values('deg'); errorbars(ax,q.deg,q,m)
+        ax.set(xlabel='Principal angle (degrees)',ylabel=METRICS[metric]); ax.grid(alpha=.2); ax.legend(fontsize=7,ncol=2)
+        save(fig,out/f'{p}_{metric}_angle_{slug(s)}',a)
+    if pairs.empty: return
+    for (p,metric),g in pairs[(pairs.angle=='pooled')&((pairs.method_a==a.reference)|(pairs.method_b==a.reference))].groupby(['policy','metric']):
+        g=g.copy(); rev=g.method_a.eq(a.reference); g['method']=np.where(rev,g.method_b,g.method_a)
+        g['mean']=np.where(rev,-g.mean_difference,g.mean_difference); lo=g.ci_low.copy(); hi=g.ci_high.copy()
+        g['ci_low']=np.where(rev,-hi,lo); g['ci_high']=np.where(rev,-lo,hi)
+        g=g[np.isfinite(g['mean'])];
+        if g.empty: continue
+        fig,ax=axes(a,max(2.6,.25*len(g)+.7)); g=g.sort_values(['scenario_id','method']).reset_index(drop=True)
+        for m,q in g.groupby('method'):
+            st=style(m); y=q['mean']; ax.errorbar(y,q.index,xerr=[np.maximum(0,y-q.ci_low),np.maximum(0,q.ci_high-y)],fmt=st['marker'],color=st['color'],capsize=2)
+        ax.axvline(0,color='black',ls='--',lw=.7); ax.set_yticks(g.index,[f'{names[s].replace(chr(10)," ")} | {m}' for s,m in zip(g.scenario_id,g.method)],fontsize=6); ax.invert_yaxis()
+        ax.set_xlabel(f'Mean difference vs. {a.reference}'); ax.grid(axis='x',alpha=.2)
+        save(fig,out/f'{p}_{metric}_paired_difference',a)
 
-def main(args):
-    trials=pd.read_csv(args.trials);dev=pd.read_csv(args.development);summary=pd.read_csv(args.summary)
-    validate(trials,dev,summary)
-    outdir=Path(args.outdir);outdir.mkdir(parents=True,exist_ok=True)
-    available=trials[['scenario_id','method','config_id']].drop_duplicates()
-    selections=select_configs(dev,args.policies,available)
-    # Explicit verification: every selected config must have held-out data.
-    missing=selections.merge(available,on=['scenario_id','method','config_id'],how='left',indicator=True)
-    if len(selections)!=2*len(args.policies)*trials.scenario_id.nunique():
-        raise ValueError('Missing method/scenario/policy configuration selections')
-    if (missing._merge!='both').any():
-        raise ValueError('Development-selected configurations missing from held-out results:\n'+str(missing[missing._merge!='both']))
-    selections.to_csv(outdir/'development_chosen_configs.csv',index=False)
-    paired=prepare_paired(trials,selections)
-    stats=build_stats(paired,trials,args.bootstrap_reps,args.confidence,args.seed)
-    stats.to_csv(outdir/'bootstrap_intervals.csv',index=False)
-    pooled=stats[stats.angle=='pooled'].copy()
-    pooled.to_csv(outdir/'pooled_comparison.csv',index=False)
-    plot_bars(stats,outdir,args.confidence)
-    plot_difference(stats,outdir,args.confidence)
-    with open(outdir/'README.txt','w',encoding='utf-8') as f:
-        f.write('Methods: Oja (QR) versus Rotation-PCA.\n')
-        f.write('Config selection: per scenario and method using development objective among configurations actually carried to held-out testing.\n')
-        f.write('min_steady, min_post, fastest denote development objectives, not test-set best cases.\n')
-        f.write('Bootstrap: percentile CI; paired whole-trial resampling, pooling angles as per-trial means.\n')
-        f.write('Differences: Rotation-PCA minus Oja; negative favors Rotation-PCA for errors and recovery.\n')
-        f.write('Recovery uses restricted_recovery to include unsuccessful recoveries.\n')
-        f.write('CIs characterize test-trial sampling variability conditional on chosen hyperparameters;\n')
-        f.write('they do not account for development selection or multiple testing.\n')
-        f.write('Scenario-specific retuning may overestimate deployment robustness: use clean-tuned transfer as follow-up.\n')
-        f.write(f'Bootstrap reps={args.bootstrap_reps}; confidence={args.confidence}; seed={args.seed}.\n')
-    print(f'Wrote {len(stats)} bootstrap rows; results at: {outdir.resolve()}')
-    display=pooled[(pooled.policy=='min_steady')&(pooled.metric=='steady_state_error')]
-    print('\nSteady-state error (development-chosen minimum steady error):')
-    print(display[['scenario_id','rotation_mean','oja_mean','difference_rotation_minus_oja','difference_ci_low','difference_ci_high']].to_string(index=False,float_format=lambda x:f'{x:.4f}'))
-
-if __name__=='__main__':
-    args=parse_args()
-    main(args)
+def main():
+    a=parse_args(); a.outdir.mkdir(parents=True,exist_ok=True)
+    plt.rcParams.update({'font.family':'DejaVu Serif','font.size':8,'axes.labelsize':8,'legend.fontsize':7,'pdf.fonttype':42,'svg.fonttype':'none'})
+    allstats=[]; allpairs=[]
+    for name,kind,t,d,settings in read_runs(a):
+        if a.methods: t=t[t.method.isin(a.methods)]; d=d[d.method.isin(a.methods)]
+        validate(t,d,settings,kind)
+        out=a.outdir/slug(name); out.mkdir(exist_ok=True)
+        chosen=choose(t,d,a.policies); chosen.to_csv(out/'development_chosen_configs.csv',index=False)
+        if chosen.empty: raise ValueError('No eligible development-selected configurations')
+        stats,pairs=infer(t,chosen,a,kind)
+        stats.to_csv(out/'bootstrap_intervals.csv',index=False); pairs.to_csv(out/'paired_differences.csv',index=False)
+        stats[stats.angle=='pooled'].to_csv(out/'pooled_comparison.csv',index=False)
+        frontier(t,out,a); plots(stats,pairs,t,out,a)
+        if a.timing:
+            if settings.get('workers')!=1 or 'iterator_us_per_sample' not in t: warnings.warn(f'{name}: timing omitted (requires recorded workers=1 and timing data)')
+            else:
+                q=t.merge(chosen,on=['scenario_id','method','config_id']).groupby(['scenario_id','policy','method'],as_index=False).iterator_us_per_sample.mean()
+                q.to_csv(out/'serial_timing.csv',index=False)
+                for p,g in q.groupby('policy'):
+                    fig,ax=axes(a,3); piv=g.pivot(index='scenario_id',columns='method',values='iterator_us_per_sample'); piv.plot.bar(ax=ax,color=[style(m)['color'] for m in piv.columns]); ax.set_ylabel('Iterator time (μs/sample)'); save(fig,out/f'{p}_serial_timing',a)
+        (out/'settings.json').write_text(json.dumps(settings,indent=2))
+        allstats.append(stats.assign(experiment=name,kind=kind)); allpairs.append(pairs.assign(experiment=name,kind=kind))
+        print(f'{name}: {len(chosen)} selections, {len(stats)} intervals -> {out}')
+    combined=pd.concat(allstats,ignore_index=True); combined.to_csv(a.outdir/'all_bootstrap_intervals.csv',index=False); pd.concat(allpairs,ignore_index=True).to_csv(a.outdir/'all_paired_differences.csv',index=False)
+    if len(allstats)>1:
+        for (p,metric),g in combined[combined.angle=='pooled'].groupby(['policy','metric']):
+            g=g[np.isfinite(g['mean'])];
+            if g.empty: continue
+            g=g.copy(); g['condition']=g.experiment+' | '+g.scenario_id; sc=list(g.condition.unique()); fig,ax=axes(a,max(3,.18*len(sc)+2))
+            for m,q in g.groupby('method'):
+                q=q.set_index('condition').reindex(sc); errorbars(ax,np.arange(len(sc)),q,m)
+            ax.set_xticks(range(len(sc)),sc,rotation=45,ha='right',fontsize=6); ax.set_ylabel(METRICS[metric]); ax.legend(ncol=2); save(fig,a.outdir/f'cross_run_{p}_{metric}',a)
+    (a.outdir/'README.txt').write_text('Configurations selected exclusively using development objectives among held-out eligible configurations. Scenario-specific tuning is not clean-tuned transfer. Held-out Pareto frontiers are descriptive, not selection rules. Pooled linear bootstrap averages angles within trial ID before resampling paired trial blocks (matching original analysis); angle seeds are distinct in current generator. Nonlinear bootstrap pairs trial and seed. Intervals are pointwise and conditional on tuning, not adjusted for multiplicity. Nonfinite metric groups have undefined intervals; no silent deletion. Timing requires explicitly recorded single-worker execution; no cross-dimensional scalability claims inferred from disparate runs.\n')
+if __name__=='__main__': main()

@@ -6,3 +6,5 @@ results/
 tests/grasta.py
 tests/LICENSE-GRASTA
 tests/LICENSE-GPL
+figures/
+results/
