@@ -195,7 +195,7 @@ where $\theta_i$ are the principal angles between the reference and estimated su
 Run the commands from the repository root in a Python environment containing NumPy, pandas, Matplotlib, and the repository's `LokerePraxis` implementation. The benchmark drivers import `dorkPCA` and `grassmann_distance` from `LokerePraxis`. Consult the repository's dependency declarations for the complete environment.
 
 ```bash
-python -m pip install numpy pandas matplotlib
+uv sync
 ```
 
 The examples assume the drivers are under `tests/`. If your checkout uses a different location, adjust the module paths accordingly. The commands reproduce the saved experiment settings; the worker count and output paths may be changed to suit available hardware. They have not been rerun as part of this documentation update.
@@ -203,7 +203,7 @@ The examples assume the drivers are under `tests/`. If your checkout uses a diff
 ### Linear publication run
 
 ```bash
-python -m tests.controlled_rotation_robustness \
+uv run python -m tests.controlled_rotation_robustness \
   --D 100 --d 10 --n-pre 10000 --n-post 10000 \
   --dev-trials 10 --test-trials 100 --seed 2027 \
   --angles 15 45 75 --tune-angles 45 75 \
@@ -223,7 +223,7 @@ python -m tests.controlled_rotation_robustness \
 ### Nonlinear publication run
 
 ```bash
-python -m tests.rbst_nonlinear \
+uv run python -m tests.rbst_nonlinear \
   --datasets circles moons --shifts abrupt gradual \
   --M 32 --d 5 --n-pre 10000 --n-post 10000 \
   --dev-trials 10 --test-trials 100 --seed 2027 \
@@ -242,7 +242,7 @@ python -m tests.rbst_nonlinear \
 For a small smoke test rather than the publication experiment:
 
 ```bash
-python -m tests.rbst_nonlinear --quick --datasets circles --shifts abrupt \
+uv run python -m tests.rbst_nonlinear --quick --datasets circles --shifts abrupt \
   --methods 'Oja (QR)' GROUSE GRASTA 'RBST (psi=0)' 'RBST (psi=1)' 'RBST (psi=2)' \
   --output results/smoke_test
 ```
@@ -251,7 +251,7 @@ python -m tests.rbst_nonlinear --quick --datasets circles --shifts abrupt \
 
 ```bash
 for ratio in 1 2.5 5 10 20; do
-  python -m tests.controlled_rotation_robustness \
+ uv run  python -m tests.controlled_rotation_robustness \
     --D 100 --d 10 --n-pre 10000 --n-post 10000 \
     --dev-trials 5 --test-trials 30 --seed 2028 \
     --angles 15 45 75 --tune-angles 45 75 --noise-sigmas 0.1 \
