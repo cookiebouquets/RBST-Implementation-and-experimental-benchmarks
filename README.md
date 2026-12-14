@@ -1,6 +1,6 @@
 # Robustness and Adaptation in Rotation-Based Subspace Tracking
 
-Research code and experimental benchmarks accompanying **Robustness and Adaptation in Rotation-Based Subspace Tracking** by Jack Basmaci and Kris Lokere.
+Research code and experimental benchmarks accompanying [**Robustness and Adaptation in Rotation-Based Subspace Tracking**](https://arxiv.org/abs/2612.18374) by Jack Basmaci and Kris Lokere.
 
 This repository investigates Rotation-Based Subspace Tracking (RBST), an online robust kernel PCA algorithm introduced by [Lokere and Fossaceca (2026)](https://arxiv.org/abs/2609.15488). We develop a low-rank implementation of its rotation updates and benchmark its accuracy, adaptation speed, and robustness against established streaming subspace estimation algorithms.
 
