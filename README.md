@@ -301,7 +301,7 @@ The present results characterize synthetic benchmarks. They do not establish uni
 
 This repository accompanies the manuscript:
 
-> Jack Basmaci and Kris Lokere. *Robustness and Adaptation in Rotation-Based Subspace Tracking*. 2026. arXiv:2612.18374, 2026.https://arxiv.org/abs/2612.18374 
+> Jack Basmaci and Kris Lokere. *Robustness and Adaptation in Rotation-Based Subspace Tracking*. 2026. arXiv:2612.18374, 2026. https://arxiv.org/abs/2612.18374 
 
 Original algorithm:
 
